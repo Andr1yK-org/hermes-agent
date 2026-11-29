@@ -12,7 +12,7 @@ import logging
 import os
 import threading
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from gateway.bot_loop_guard import BotLoopGuard
 from gateway.config import Platform
@@ -254,9 +254,14 @@ class GatewayAuthorizationMixin:
         unscoped (restored sources need that), so a target it picks itself — config- or
         payload-rendered — must be one an enabled default-bot route maps to it: the cron rule
         (``SharedRouteAdapters``). Its own adapter, the primary and every non-satellite pass. The
-        target only exists at send time, so this check cannot move into the adapter map."""
+        target only exists at send time, so this check cannot move into the adapter map.
+
+        Per platform: a profile that owns a bot on ANOTHER platform (an email inbox, its own Discord bot)
+        is still a satellite on this one, so the gate applies here too (``_target_adapter`` lends it the
+        primary's bot for routed targets)."""
         profile_name = (profile or "").strip()
-        if not profile_name or profile_name == "default" or not self._is_shared_bot_satellite(profile_name):
+        if (not profile_name or profile_name == "default"
+                or not self._is_shared_bot_satellite(profile_name, platform)):
             return True
         if platform in (self._profile_adapters_map().get(profile_name) or {}):
             return True
@@ -273,6 +278,41 @@ class GatewayAuthorizationMixin:
         target = {"chat_id": str(chat_id or ""), "thread_id": str(thread_id) if thread_id else None}
         shared = SharedRouteAdapters({platform: sentinel}, routes, dispatch_routes=dispatch_routes)
         return shared.get(platform, target) is sentinel
+
+    def _target_adapter(self, platform: Optional[Platform], profile: Optional[str], chat_id,
+                        thread_id=None) -> tuple[Any, bool]:
+        """``(adapter, refused)`` for a send to an explicit (*chat_id*, *thread_id*) on behalf of *profile*.
+
+        The destination-gated counterpart of ``_authorization_adapter`` for callers that know their
+        target (webhook response legs, ``send_message``): the profile's own adapter map first, gated by
+        ``_shared_bot_target_allowed``; then, for a profile that is a shared-bot satellite on THIS
+        platform but owns a bot elsewhere (so ``_adapters_for_profile`` does not layer the primary's
+        bots), the primary's transport for exactly the targets a default-bot route maps to it. Before
+        this, such a profile (e.g. one with its own email inbox, Telegram routed through the default
+        bot) failed every explicit send with "Platform telegram not connected".
+
+        ``refused`` is True when the profile's own map holds an adapter but the target is not routed to
+        *profile* (unchanged #147602 rule; callers report a routing refusal); ``(None, False)`` = no
+        transport (the caller's standalone path, as before).
+        """
+        if platform is None:
+            return None, False
+        adapter = self._authorization_adapter(platform, profile)
+        if adapter is not None:
+            return (adapter, False) if self._shared_bot_target_allowed(platform, profile, chat_id, thread_id) \
+                else (None, True)
+        profile_name = (profile or "").strip()
+        if (not profile_name or profile_name == "default"
+                or platform in (self._profile_adapters_map().get(profile_name) or {})
+                or not self._is_shared_bot_satellite(profile_name, platform)):
+            return None, False
+        from gateway.delivery import resolve_delivery_transport
+        # Purely additive: an unrouted target stays "no transport" here (the caller's standalone path,
+        # exactly as before), so only a routed target ever changes outcome — it now gets the shared bot.
+        if not self._shared_bot_target_allowed(platform, profile_name, chat_id, thread_id):
+            return None, False
+        transport = resolve_delivery_transport(platform, self.config, self._primary_adapters())  # type: ignore[attr-defined]
+        return (transport.adapter if transport is not None else None), False
 
     def _is_routed_turn_origin(self, platform: Platform, profile: str, chat_id, thread_id=None) -> bool:
         """Whether the target is in the running turn's own chat and the inbound matcher

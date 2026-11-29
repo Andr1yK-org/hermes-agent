@@ -237,19 +237,38 @@ class SharedRouteAdapters:
     ``shared_route_adapters_for_current_home`` so both tables come from one read.
 
     See #101113.
+
+    ``own`` / ``owned``: a MIXED satellite owns a bot on some platform (an email inbox, its own Discord
+    bot) and rides the primary's bot on others. Platforms it owns are its credential boundary: they
+    resolve to its own adapter only (``own_adapters``), never the primary's, even while that bot is
+    down; every other platform follows the route rule above. Before, owning any bot made cron skip
+    this view entirely, so the routed platforms failed "not configured/enabled".
     """
 
-    def __init__(self, primary_adapters, routes, dispatch_routes=_READ_DISPATCH_ROUTES) -> None:
+    def __init__(self, primary_adapters, routes, dispatch_routes=_READ_DISPATCH_ROUTES, *,
+                 own=None, owned=None) -> None:
         self._primary = dict(primary_adapters or {})
         self._routes = list(routes or [])
         if dispatch_routes is _READ_DISPATCH_ROUTES:
             dispatch_routes = _primary_route_tables_for_current_home()[1]
         self._dispatch_routes = None if dispatch_routes is None else list(dispatch_routes)
+        self._own = {p: a for p, a in dict(own or {}).items() if getattr(p, "value", p) != "local"}
+        self._owned = set(owned or ()) | set(self._own)
 
     def __bool__(self) -> bool:
         return bool(self._primary) and bool(self._routes)
 
+    def owns(self, platform) -> bool:
+        """True when *platform* is this profile's own bot (resolve through ``own_adapters``)."""
+        return platform in self._owned
+
+    @property
+    def own_adapters(self) -> dict:
+        return dict(self._own)
+
     def get(self, platform, target=None, default=None):
+        if platform in self._owned:
+            return self._own.get(platform, default)
         if not target or self._dispatch_routes is None:
             return default
         adapter = self._primary.get(platform)
@@ -302,11 +321,13 @@ class SharedRouteAdapters:
                      if r.matches(str(route.platform), **{**matched, "guild_id": r.guild_id})), route)
 
 
-def shared_route_adapters_for_current_home(primary_adapters) -> SharedRouteAdapters:
+def shared_route_adapters_for_current_home(primary_adapters, *, own=None, owned=None) -> SharedRouteAdapters:
     """Cron's view of the primary's bots for the profile being served, with its own routes and the
-    dispatch routes taken from one read; falsy when no route maps here (or the read failed)."""
+    dispatch routes taken from one read; falsy when no route maps here (or the read failed).
+    ``own``/``owned``: the profile's own bots (a mixed satellite), see ``SharedRouteAdapters``."""
     routes, dispatch_routes = _primary_route_tables_for_current_home()
-    return SharedRouteAdapters(primary_adapters, routes, dispatch_routes=dispatch_routes)
+    return SharedRouteAdapters(primary_adapters, routes, dispatch_routes=dispatch_routes, own=own, owned=owned)
+
 
 
 def has_credential_platform(adapters, owned=None) -> bool:

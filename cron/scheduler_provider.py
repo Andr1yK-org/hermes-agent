@@ -578,6 +578,12 @@ class InProcessCronScheduler(CronScheduler):
             owned = (profile_bot_platforms or {}).get(profile_name)
             if not has_credential_platform(tick_adapters, owned) and adapters:
                 return shared_route_adapters_for_current_home(adapters)
+            if adapters:
+                # Mixed satellite (own bot on some platform, routed through the primary on others):
+                # owned platforms stay on its own bots, routed targets elsewhere ride the primary's.
+                layered = shared_route_adapters_for_current_home(adapters, own=tick_adapters, owned=owned)
+                if layered:
+                    return layered
             return tick_adapters
 
         # Recovery + heartbeat per profile; one broken store must not abort startup for the others.

@@ -209,6 +209,8 @@ class WebhookAdapter(BasePlatformAdapter):
     serves_profile_prefix: bool = True
 
     def __init__(self, config: PlatformConfig):
+        from hermes_constants import get_hermes_home
+
         super().__init__(config, Platform.WEBHOOK)
         extra = config.extra
         # Empty string / null host normalises to None ("bind all families").
@@ -216,6 +218,8 @@ class WebhookAdapter(BasePlatformAdapter):
         self._port: int = int(extra.get("port", DEFAULT_PORT))
         self._global_secret: str = extra.get("secret", "")
         self._static_routes: dict[str, dict] = extra.get("routes", {})
+        # Durable admission reloads routes under the target profile, but the store belongs to the listener.
+        self._subscriptions_path = get_hermes_home() / _DYNAMIC_ROUTES_FILENAME
         self._dynamic_routes: dict[str, dict] = {}
         self._dynamic_routes_stat: Optional[tuple] = None
         self._routes: dict[str, dict] = dict(self._static_routes)
@@ -449,9 +453,8 @@ class WebhookAdapter(BasePlatformAdapter):
         atomic rename, which also gives the file a new inode, so a restored mtime cannot hide a change;
         ``file_cache_version`` also catches a same-tick same-size edit made in place (a hand edit).
         """
-        from hermes_constants import get_hermes_home
         from utils import file_cache_version
-        subs_path = get_hermes_home() / _DYNAMIC_ROUTES_FILENAME
+        subs_path = self._subscriptions_path
         try:
             stat_key = file_cache_version(subs_path)
         except FileNotFoundError:
@@ -1048,8 +1051,6 @@ class WebhookAdapter(BasePlatformAdapter):
         except ValueError:
             return SendResult(success=False, error=f"Unknown platform: {platform_name}")
         profile = delivery.get("profile")
-        if not (adapter := self._find_adapter(target_platform, profile)):
-            return SendResult(success=False, error=f"Platform {platform_name} not connected")
         extra = delivery.get("deliver_extra", {})
         chat_id = extra.get("chat_id", "")
         # Whole leg under the routed profile's scope: the home channel comes from THAT profile's config
@@ -1059,13 +1060,25 @@ class WebhookAdapter(BasePlatformAdapter):
             if not chat_id:
                 home = self._delivery_config(profile).get_home_channel(target_platform)
                 if not home:
+                    if not self._find_adapter(target_platform, profile):
+                        return SendResult(success=False, error=f"Platform {platform_name} not connected")
                     return SendResult(success=False, error=f"No chat_id or home channel for {platform_name}")
                 chat_id = home.chat_id
             thread_id = extra.get("message_thread_id") or extra.get("thread_id")  # Telegram forum topics
-            # Runtime gate on the FINAL target (payload-rendered chat_id included): a shared-bot
-            # satellite rides the primary's bot only to chats routed to it (#147602).
-            if not self.gateway_runner._shared_bot_target_allowed(target_platform, profile, chat_id, thread_id):
+            # Destination-gated on the FINAL target (payload-rendered chat_id included): the routed
+            # profile's own bot, or — for a shared-bot satellite on this platform, even one owning a bot
+            # elsewhere (an email inbox) — the primary's bot only to chats routed to it (#147602).
+            runner = self.gateway_runner
+            if callable(getattr(type(runner), "_target_adapter", None)):
+                adapter, refused = runner._target_adapter(target_platform, profile, chat_id, thread_id)
+            else:  # runner stubs without the authz mixin: the pre-existing own-map + gate path
+                adapter = self._find_adapter(target_platform, profile)
+                refused = adapter is not None and not runner._shared_bot_target_allowed(
+                    target_platform, profile, chat_id, thread_id)
+            if refused:
                 return SendResult(success=False, error=f"{platform_name}:{chat_id} is not routed to profile {profile}")
+            if adapter is None:
+                return SendResult(success=False, error=f"Platform {platform_name} not connected")
             result = await adapter.send(chat_id, content, metadata={"thread_id": thread_id} if thread_id else None)
             if result.success:
                 self._mirror_delivery(platform_name, str(chat_id), content, delivery, thread_id)
