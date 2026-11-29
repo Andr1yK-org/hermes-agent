@@ -668,7 +668,8 @@ def _enter_code_on_page(backend: Any, handle: str, meta: Any, origin: str, effec
 
 
 @plugin_errors_as_refusal
-def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_identifier: bool = True) -> str:
+def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_identifier: bool = True,
+                       form: str = "login") -> str:
     """Fill the current page's login from a vault handle: the identifier and the password.
 
     The identifier is typed as trusted browser input: a normal input tool writes the value into
@@ -677,6 +678,9 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
     wherever focus is). Both are read back. A card or address item goes by the same JS write:
     the login identifier is the only value ever typed.
     Pass ``with_identifier=False`` to write the password only.
+    ``form="signup"`` (login items only) fills the page's create-account form instead of its sign-in
+    form: the identifier and every password box of that form (password + confirm); see
+    ``select_signup_fills`` for how the form is chosen.
     The password is resolved server-side and never enters a result; the result reports only
     counts and metadata.
     """
@@ -705,6 +709,9 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
                 ),
             }
         )
+    if form == "signup" and meta.kind != "login":
+        return json.dumps({"success": False, "error_type": "invalid_form",
+                           "error": f"form=signup fills a create-account form and takes a login item, not a {meta.kind} item."})
     # Origin binding pre-check (the authoritative re-check runs inside the fill script), before the user is
     # asked to confirm a card, before the backend's fill_context is entered and before any value is resolved.
     page = _bound_page_origin(effective_task_id, meta, meta.kind)
@@ -720,7 +727,8 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, *, with_ident
             return json.dumps(refusal)
         nonce = secrets.token_hex(8)  # binds this fill to THIS inspection's stamps
         with _stamps_removed(effective_task_id, nonce):
-            return _fill_bound_page(backend, handle, meta, page.origin, effective_task_id, nonce, with_identifier)
+            return _fill_bound_page(backend, handle, meta, page.origin, effective_task_id, nonce, with_identifier,
+                                    form=form)
 
 
 def _identifier_fill(classified: list, raw_controls: list[dict[str, Any]],
@@ -1082,10 +1090,10 @@ def _read_back(task_id: str, fills: list[dict[str, Any]], nonce: str, page_origi
 
 
 def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, effective_task_id: str,
-                     nonce: str, with_identifier: bool = False) -> str:
+                     nonce: str, with_identifier: bool = False, *, form: str = "login") -> str:
     """Inspect the page (stamping under ``nonce``), resolve the item's secret and write it; runs inside
     the backend's fill_context after the origin guard passed. ``with_identifier`` also writes the
-    login's (non-secret) identifier."""
+    login's (non-secret) identifier. ``form="signup"`` targets the create-account form."""
     from agent.redact import register_vault_redaction_value
     from agent.vault_login_classifier import (
         ClassifiedLoginControl,
@@ -1097,6 +1105,7 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
         classify_login_control,
         select_checkout_fills,
         select_password_fill,
+        select_signup_fills,
     )
     from agent.vault_backends import UnlockRequired
     from agent.vault_store import ADDRESS_FIELDS, PAYMENT_FIELDS, scrub_secret_from_text
@@ -1126,13 +1135,28 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
         result = classify(control)
         if result is not None:
             classified.append(result)
-    if not classified:
+    signup = meta.kind == "login" and form == "signup"
+    signup_passwords: list[int] = []
+    identifier_fill: list[dict[str, Any]] = []
+    if signup:
+        # Chosen before any value is resolved: an ambiguous page is refused without touching the secret.
+        signup_passwords, identifier_fill, refusal = select_signup_fills(
+            raw_controls, str(meta.identifier or "") if with_identifier else "", meta.identifier_type)
+        if refusal:
+            return json.dumps({"success": False, "error_type": "signup_form_not_found", "error": refusal})
+    elif not classified:
         return json.dumps({"success": False, "error": f"No {meta.kind} form fields were found on the current page."})
 
     # ── Resolve secret and fill (secret never enters any logged string) ─────
-    identifier_fill: list[dict[str, Any]] = []
     try:
-        if meta.kind == "login":
+        if signup:
+            secret = {"password": backend.resolve_password(handle)}
+            # ``current-password`` is the fill script's password token: JS write only, type=password only.
+            fills = [{"index": i, "token": "current-password", "value": secret["password"]}
+                     for i in signup_passwords] if secret["password"] else []
+            if fills:
+                fills += identifier_fill
+        elif meta.kind == "login":
             secret = {"password": backend.resolve_password(handle)}
             fills = select_password_fill(classified, secret["password"])
             if with_identifier:
@@ -1200,6 +1224,11 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
         # exactly when one was targeted.
         out["identifier_filled"] = bool(identifier_fill)
         out["next"] = _login_next(meta, identifier_filled=bool(identifier_fill))
+        if signup:
+            out["form"] = "signup"
+            out["password_fields"] = len(signup_passwords)
+            out["next"] = ("Fill any other required sign-up fields, then submit with THIS form's create-account / "
+                           "sign-up button (not the sign-in form's). " + out["next"])
     if meta.kind != "login":
         out["fields"] = sorted(f["token"] for f in fills)  # which controls were targeted, never the values
     return json.dumps(out)
@@ -1239,7 +1268,9 @@ BROWSER_VAULT_SCHEMA = {
         "Actions: list (call first: saved logins/cards/addresses as handles; locked password managers appear "
         "under `locked`); fill (handle: a login writes the identifier and the password, card fields after the "
         "user confirms, address fields; refused unless the page "
-        "origin matches the item); save_login (nothing saved for this site: the user enters it in a masked prompt, "
+        "origin matches the item; form=signup puts a login item into the page's create-account form instead of "
+        "its sign-in form, e.g. right after creating the item for a new account); save_login (nothing saved for "
+        "this site: the user enters it in a masked prompt, "
         "Hermes saves and fills it); enter_code (a one-time/2FA code after the password: generated from a saved "
         "authenticator key or asked of the user; no_code_field means approve on their device); unlock (backend: "
         "ask the user to unlock 1Password/Bitwarden). Never type, ask for or repeat a password, card number, CVC "
@@ -1256,6 +1287,10 @@ BROWSER_VAULT_SCHEMA = {
             "target": {"type": "string", "enum": ["browser", "preview"],
                        "description": "fill / save_login / enter_code: 'preview' = the Desktop in-app browser "
                                       "page beside the chat, 'browser' = the managed automation browser."},
+            "form": {"type": "string", "enum": ["login", "signup"],
+                     "description": "fill with a login item only: 'login' (default) = the sign-in form; 'signup' = "
+                                    "the create-account form (new-password box, or a sign up / register / create "
+                                    "account button), identifier + every password box in it."},
         },
         "required": ["action"],
     },
@@ -1289,8 +1324,11 @@ def _handle_vault(args: dict[str, Any], **kwargs) -> str:
         return browser_vault_list()
     if action == "unlock":
         return browser_vault_unlock(str(args.get("backend") or ""))
+    form = str(args.get("form") or "login")
+    if action == "fill" and form not in ("login", "signup"):
+        return json.dumps({"success": False, "error_type": "invalid_form", "error": "form must be 'login' or 'signup'."})
     page_ops = {
-        "fill": lambda: browser_vault_fill(handle=handle, task_id=tid),
+        "fill": lambda: browser_vault_fill(handle=handle, task_id=tid, form=form),
         "save_login": lambda: browser_vault_save_login(label=label, task_id=tid),
         "enter_code": lambda: browser_vault_enter_code(handle=handle, task_id=tid),
     }
