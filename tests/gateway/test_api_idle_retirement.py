@@ -64,6 +64,78 @@ async def test_api_admission_committed_after_its_session_retired_runs_with_its_o
 
 
 @pytest.mark.asyncio
+async def test_receipt_poll_racing_idle_retirement_answers_from_its_row(api, owner, monkeypatch):
+    """A run's receipt is polled as its conversation goes idle: the drain's idle exit retires the
+    session while the poll reads the admission off the loop. The poll answers the settled receipt
+    from that row instead of failing on the missing in-memory session (an HTTP 500)."""
+    from gateway.session_contract import SessionActor, SessionRef
+    from gateway.session_retirement import retire_idle
+    _answer(owner, [])
+    admitted = admit_api_turn(api, session_id='conv', user_message='one', conversation_history=[])
+    await asyncio.wait_for(observe_api_turn(admitted), 10)
+    await async_wait_until(lambda: 'conv' not in owner.sessions, timeout=10, what='the idle API session to retire')
+    ref, loop = SessionRef(owner.profile_id, 'conv'), asyncio.get_running_loop()
+    admissions, read, retired = owner.persistence.admissions, owner.persistence.admissions.get, []
+
+    async def retire():
+        retired.append(retire_idle(owner, 'conv', owner.sessions['conv'], owner.physical_target(ref)))
+
+    def get(**kwargs):  # the drain's idle exit runs on the loop while this worker thread reads
+        row = read(**kwargs)
+        if not retired:
+            asyncio.run_coroutine_threadsafe(retire(), loop).result(10)
+        return row
+    monkeypatch.setattr(admissions, 'get', get)
+    actor = SessionActor('api', owner.profile_id, frozenset({'session:submit', 'session:control'}), 'api-run:poll')
+    receipt = await owner.receipt(actor, ref, admitted[2]['admission_id'])
+    assert retired == [True] and 'conv' not in owner.sessions
+    assert (receipt.status, receipt.outcome) == ('terminal', 'completed')
+
+
+@pytest.mark.asyncio
+async def test_stop_of_a_queued_run_racing_idle_retirement_settles_it(api, owner, monkeypatch):
+    """Stop cancels the queued follower while the turn ahead of it ends: the drain finds the FIFO
+    empty and retires the conversation before the cancel's off-loop commit returns. The cancel
+    still settles (its waiter wakes) instead of failing on the missing in-memory session."""
+    from gateway.session_contract import SessionActor, SessionRef
+    import threading
+    gate, running, replies = threading.Event(), threading.Event(), []  # the turn runs off the test loop
+
+    async def handle(event):
+        from gateway.session_results import execution_result
+        running.set()
+        await asyncio.to_thread(gate.wait, 15)
+        replies.append(event.text)
+        execution_result.get()['result'] = {'final_response': 'ok'}
+        return 'ok'
+    owner.runner._handle_message = handle
+    head = asyncio.ensure_future(observe_api_turn(
+        admit_api_turn(api, session_id='conv', user_message='one', conversation_history=[])))
+    await async_wait_until(running.is_set, timeout=10, what='the head turn to run')
+    queued = admit_api_turn(api, session_id='conv', user_message='two', conversation_history=[])
+    admission_id, loop = queued[2]['admission_id'], asyncio.get_running_loop()
+    admissions = owner.persistence.admissions
+    commit = admissions.cancel
+
+    async def head_ends_and_retires():
+        gate.set()
+        await async_wait_until(lambda: 'conv' not in owner.sessions, timeout=10, what='the idle drain to retire it')
+
+    def cancel(**kwargs):  # the head turn ends on the loop after this commit, before it returns
+        row = commit(**kwargs)
+        asyncio.run_coroutine_threadsafe(head_ends_and_retires(), loop).result(15)
+        return row
+    monkeypatch.setattr(admissions, 'cancel', cancel)
+    waiter = loop.create_future()
+    owner.waiters[admission_id] = waiter
+    actor = SessionActor('api', owner.profile_id, frozenset({'session:submit', 'session:control'}), 'api-run:stop')
+    receipt = await owner.cancel_queued(actor, SessionRef(owner.profile_id, 'conv'), admission_id)
+    assert (receipt.status, receipt.outcome) == ('terminal', 'cancelled')
+    assert waiter.done() and replies == ['one']
+    assert (await asyncio.wait_for(head, 10))[0]['final_response'] == 'ok'
+
+
+@pytest.mark.asyncio
 async def test_api_session_with_a_viewer_or_queued_input_stays(api, owner):
     """Retirement sheds only what nobody uses: a session a viewer subscribes to stays after idle."""
     replies = []
