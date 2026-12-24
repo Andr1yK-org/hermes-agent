@@ -107,8 +107,15 @@ def _live_adapter(platform, chat_id=None, thread_id=None, *, lookup_failed_warni
             return runner, runner.adapters.get(platform)
         from hermes_cli.profiles import get_active_profile_name
         profile = get_active_profile_name()
-        adapter = resolve(platform, profile)
-        allowed = adapter is None or runner._shared_bot_target_allowed(platform, profile, chat_id, thread_id)
+        target_adapter = getattr(runner, "_target_adapter", None)
+        if callable(getattr(type(runner), "_target_adapter", None)) and chat_id:
+            # Destination-gated: also lends the shared bot to a satellite that owns a bot on another
+            # platform (an email inbox), for exactly the chats a default-bot route maps to it.
+            adapter, refused = target_adapter(platform, profile, chat_id, thread_id)
+            allowed = not refused
+        else:
+            adapter = resolve(platform, profile)
+            allowed = adapter is None or runner._shared_bot_target_allowed(platform, profile, chat_id, thread_id)
     except Exception:
         if lookup_failed_warning:
             logger.warning(lookup_failed_warning, exc_info=True)
