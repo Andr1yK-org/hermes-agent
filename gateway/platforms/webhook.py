@@ -81,6 +81,7 @@ _SIGNATURE_SCHEMES: dict[str, frozenset[str]] = {
     "github": frozenset({"github"}),
     "gitlab": frozenset({"gitlab", "standard"}),
     "linear": frozenset({"linear"}),
+    "sentry": frozenset({"sentry"}),
 }
 _UNPINNED_SIGNATURE_FAMILIES = frozenset().union(*_SIGNATURE_SCHEMES.values())
 _TEMPLATE_KEY_RE = re.compile(r"\{([a-zA-Z0-9_.]+)\}")
@@ -113,6 +114,7 @@ _SIGNED_DELIVERY_IDS = {
     "v2": lambda headers, body: _signed_content_id(headers["X-Webhook-Timestamp"].encode() + b"." + body),
     "github": lambda headers, body: _signed_content_id(body),
     "linear": lambda headers, body: _signed_content_id(body),
+    "sentry": lambda headers, body: _signed_content_id(body),
     "gitlab": lambda headers, body: _signed_content_id(body),
 }
 
@@ -1050,6 +1052,7 @@ class WebhookAdapter(BasePlatformAdapter):
         # The first family present commits the request to that scheme. V2 ranks above V1 so a
         # captured mixed V1+V2 request with its timestamp stripped cannot downgrade to body-only V1.
         present = {"standard": any(svix), "linear": _header("linear-signature"),
+                   "sentry": _header("Sentry-Hook-Signature"),
                    "github": headers.get("X-Hub-Signature-256", ""), "gitlab": headers.get("X-Gitlab-Token", ""),
                    "v2": headers.get("X-Webhook-Signature-V2", ""), "v1": headers.get("X-Webhook-Signature", "")}
         family = next((name for name, value in present.items() if value), None)
@@ -1077,6 +1080,14 @@ class WebhookAdapter(BasePlatformAdapter):
             return family if _validate_svix_signature(body, secret, *svix) else None
         if family == "linear":
             return family if secrets_match(present["linear"], _hex_hmac(secret, body)) else None
+        if family == "sentry":
+            # Sentry integrations: hex HMAC-SHA256 of the body under the client secret. The body
+            # is all it signs, so a stale Sentry-Hook-Timestamp is rejected to narrow replays.
+            if not _timestamp_fresh(_header("Sentry-Hook-Timestamp"),
+                                    "[webhook] Route '%s' Sentry hook timestamp outside replay window",
+                                    route_name):
+                return None
+            return family if secrets_match(present["sentry"], _hex_hmac(secret, body)) else None
         if family == "github":
             return family if secrets_match(present["github"], "sha256=" + _hex_hmac(secret, body)) else None
         if family == "gitlab":
