@@ -186,6 +186,95 @@ def select_password_fill(
     ]
 
 
+# ── Sign-up fill (``browser_vault fill form=signup``) ─────────────────────────────────────────────
+# A sign-up form takes the same saved login (identifier + the password generated for the new
+# account) but is chosen by the opposite rules: its password boxes are new-password / confirm boxes,
+# which the login fill excludes, and a page carrying both forms (Hacker News: Login + Create Account,
+# both ``acct``/``pw``) must get the creation form, not the first one. The form is told apart by what
+# it says it does: an ``autocomplete=new-password`` box, then the text of its own submit controls
+# (``formHint`` from the inspection script — never links or page text, which mention both).
+_RE_SIGNUP_FORM = re.compile(
+    r"\b(?:sign\s*up|register|registration|create\s+(?:(?:an|a|my|your|new)\s+)?account|join|get\s+started)\b")
+_RE_LOGIN_FORM = re.compile(r"\b(?:log\s*in|sign\s*in)\b")
+# Identifier tokens a saved identifier may go into, best first. A plain username never goes into an
+# email or phone box (the form would reject it, or worse, accept it as the wrong field).
+_SIGNUP_IDENTIFIER_TOKENS = {"email": ("email", "username"), "tel": ("tel", "username"), "username": ("username",)}
+_SIGNUP_IDENTIFIER_BOX_TYPES = {"email": ("text", "email"), "tel": ("text", "tel"), "username": ("text",)}
+
+
+def select_signup_fills(raw_controls: list[dict[str, Any]], identifier: str = "",
+                        identifier_type: Optional[str] = None) -> tuple[list[int], list[dict[str, Any]], str]:
+    """Pick the sign-up form on the page and the controls to fill in it.
+
+    Returns ``(password_indices, identifier_fill, refusal)``: every password box of the chosen form
+    (password + confirm), the identifier fill for that same form (``[]`` when no single box fits),
+    and a refusal reason (non-empty only when nothing should be filled). No value is involved: the
+    caller attaches the password to the indices after the choice is made.
+
+    Form choice, first rule that leaves exactly one form wins: the only form with a password box;
+    the only one with an ``autocomplete=new-password`` box; the only one whose submit controls read
+    sign up / register / create account / join; the only one whose submit does NOT read log in /
+    sign in. Anything else is ambiguous and refused rather than guessed.
+    """
+    controls: list[LoginControl] = []
+    hints: dict[Optional[int], str] = {}
+    for raw in raw_controls:
+        if not isinstance(raw, dict):
+            continue
+        try:
+            control = LoginControl.from_dict(raw)
+        except (TypeError, ValueError):
+            continue
+        controls.append(control)
+        hint = _normalize_text(str(raw.get("formHint") or ""))
+        if hint and not hints.get(control.form_index):
+            hints[control.form_index] = hint
+
+    passwords = [c for c in controls if c.type == "password" and not classify_otp_controls([c])]
+    if not passwords:
+        return [], [], "No password field was found on this page: it has no sign-up form to fill."
+    groups: list[Optional[int]] = []
+    for c in passwords:
+        if c.form_index not in groups:
+            groups.append(c.form_index)
+
+    def _only(candidates: list[Optional[int]]) -> Optional[list[Optional[int]]]:
+        return candidates if len(candidates) == 1 else None
+
+    def _says(pattern: re.Pattern, group: Optional[int]) -> bool:
+        return bool(pattern.search(hints.get(group, "")))
+
+    new_password = [g for g in groups if any("new-password" in c.autocomplete.lower().split()
+                                             for c in passwords if c.form_index == g)]
+    pool = new_password or groups
+    chosen = (_only(groups) or _only(new_password)
+              or _only([g for g in pool if _says(_RE_SIGNUP_FORM, g)])
+              or _only([g for g in pool if not _says(_RE_LOGIN_FORM, g)] if len(pool) > 1 else []))
+    if chosen is None:
+        return [], [], ("This page has several password forms and none of them reads as the sign-up form "
+                        "(no new-password box and no sign-up / register / create-account button). Nothing was filled.")
+    form = chosen[0]
+    password_indices = [c.index for c in passwords if c.form_index == form]
+
+    if not identifier:
+        return password_indices, [], ""
+    kind = "tel" if identifier_type == "phone" else ("email" if "@" in identifier else "username")
+    accepted = _SIGNUP_IDENTIFIER_TOKENS[kind]
+    in_form = [c for c in controls if c.form_index == form and c.type != "password" and not classify_otp_controls([c])]
+    classified = [r for r in (classify_login_control(c) for c in in_form) if r is not None and r.token in accepted]
+    if classified:
+        best = min(classified, key=lambda r: (accepted.index(r.token), -r.score, r.control.index))
+        box = best.control.index
+    else:
+        # No box says what it is (HN's ``acct``): take the single unlabelled text box of the form.
+        boxes = [c.index for c in in_form if c.type in _SIGNUP_IDENTIFIER_BOX_TYPES[kind]
+                 and classify_login_control(c) is None and not is_excluded_login_control(c)]
+        if len(boxes) != 1:
+            return password_indices, [], ""
+        box = boxes[0]
+    return password_indices, [{"index": box, "token": kind, "value": identifier}], ""
+
+
 def classify_checkout_control(control: LoginControl) -> Optional[ClassifiedLoginControl]:
     """Classify one control as a payment/address fill target (autocomplete token exact match 100,
     label/name heuristic 70), or None. Password/email inputs are never checkout targets."""
@@ -272,6 +361,23 @@ _LOGIN_CONTROL_INSPECTION_JS_TEMPLATE = """(() => {
     }
   })(document);
   elements.forEach((element, index) => element.setAttribute("data-hermes-vault-slot-" + nonce, String(index)));
+  // What the control's form says it does: its id/name/aria-label and its own submit controls' text
+  // (the sign-up fill tells "Create Account" from "Login" by it). Never links or page text.
+  const formHints = new Map();
+  const formHint = (form) => {
+    if (!form) return "";
+    if (formHints.has(form)) return formHints.get(form);
+    let hint = "";
+    try {
+      const parts = ["id", "name", "aria-label"].map((a) => form.getAttribute(a) || "");
+      for (const b of form.querySelectorAll("button, input[type=submit], input[type=button]")) {
+        parts.push(b.tagName === "INPUT" ? (b.value || "") : (b.textContent || ""));
+      }
+      hint = parts.join(" ").replace(/\\s+/g, " ").trim().slice(0, 300);
+    } catch (e) { hint = ""; }
+    formHints.set(form, hint);
+    return hint;
+  };
   const out = elements.flatMap((element, index) => {
     if (element.disabled || element.readOnly) return [];
     if (["hidden", "submit", "button", "reset", "file", "image", "checkbox", "radio"].includes(element.type)) return [];
@@ -288,6 +394,7 @@ _LOGIN_CONTROL_INSPECTION_JS_TEMPLATE = """(() => {
       // ("off one-time-code"), which would hide the token the exclusions look for.
       autocomplete: element.getAttribute("autocomplete") || "",
       formIndex: resolvedFormIndex >= 0 ? resolvedFormIndex : null,
+      formHint: resolvedFormIndex >= 0 ? formHint(element.form) : "",
       index,
       maxLength: element.maxLength > 0 ? element.maxLength : null,
       label: [
